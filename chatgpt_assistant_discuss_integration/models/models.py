@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -153,6 +154,12 @@ class Channel(models.Model):
         string="ChatGPT Conversation Sessions",
         help="JSON mapping of session/user IDs to OpenAI conversation IDs",
         default='{}',
+    )
+    chatgpt_conversation_prompt_hashes = fields.Text(
+        string="ChatGPT Conversation Prompt Hashes",
+        help="JSON mapping of session/user IDs to their conversation's developer prompt hash",
+        default='{}',
+        copy=False,
     )
     
     # Track which conversations were started by ChatGPT to maintain continuity
@@ -538,34 +545,87 @@ class Channel(models.Model):
             return ''
         return (self.livechat_channel_id.chatgpt_vector_store_id or '').strip()
 
-    def _get_conversation_for_session(self, session_key, client):
+    def _get_conversation_for_session(self, session_key, client, instructions):
         """Get or create an OpenAI conversation for a specific session."""
         try:
             conversation_sessions = json.loads(self.chatgpt_conversation_sessions or '{}')
         except (json.JSONDecodeError, TypeError):
             conversation_sessions = {}
-        
+        try:
+            prompt_hashes = json.loads(self.chatgpt_conversation_prompt_hashes or '{}')
+        except (json.JSONDecodeError, TypeError):
+            prompt_hashes = {}
+
+        prompt_hash = hashlib.sha256(instructions.encode('utf-8')).hexdigest()
         conversation_id = conversation_sessions.get(session_key)
-        
-        if not conversation_id:
+        prompt_changed = conversation_id and prompt_hashes.get(session_key) != prompt_hash
+        is_new_conversation = not conversation_id or bool(prompt_changed)
+
+        if is_new_conversation:
             conversation = client.conversations.create()
             conversation_id = conversation.id
             conversation_sessions[session_key] = conversation_id
-            self.sudo().write({'chatgpt_conversation_sessions': json.dumps(conversation_sessions)})
-            _logger.info(f"Created new OpenAI conversation {conversation_id} for session {session_key} in channel {self.id}")
+            prompt_hashes[session_key] = prompt_hash
+            self.sudo().write({
+                'chatgpt_conversation_sessions': json.dumps(conversation_sessions),
+                'chatgpt_conversation_prompt_hashes': json.dumps(prompt_hashes),
+            })
+            reason = 'instructions_changed' if prompt_changed else 'new_session'
+            _logger.info(
+                "Created OpenAI conversation for session %s in channel %s: reason=%s",
+                session_key, self.id, reason,
+            )
         else:
-            _logger.info(f"Using existing OpenAI conversation {conversation_id} for session {session_key} in channel {self.id}")
-        
-        return conversation_id, conversation_sessions
+            _logger.info(
+                "Using existing OpenAI conversation for session %s in channel %s",
+                session_key, self.id,
+            )
 
-    def _replace_invalid_conversation(self, session_key, conversation_sessions, client):
+        return conversation_id, conversation_sessions, prompt_hashes, prompt_hash, is_new_conversation
+
+    def _replace_invalid_conversation(
+        self, session_key, conversation_sessions, prompt_hashes, prompt_hash, client
+    ):
         """Replace a deleted or invalid OpenAI conversation for a session."""
         conversation = client.conversations.create()
         conversation_id = conversation.id
         conversation_sessions[session_key] = conversation_id
-        self.sudo().write({'chatgpt_conversation_sessions': json.dumps(conversation_sessions)})
-        _logger.warning(f"Created replacement conversation {conversation_id} for session {session_key} in channel {self.id}")
+        prompt_hashes[session_key] = prompt_hash
+        self.sudo().write({
+            'chatgpt_conversation_sessions': json.dumps(conversation_sessions),
+            'chatgpt_conversation_prompt_hashes': json.dumps(prompt_hashes),
+        })
+        _logger.warning(
+            "Created replacement OpenAI conversation for session %s in channel %s",
+            session_key, self.id,
+        )
         return conversation_id
+
+    def _log_openai_response_usage(self, response, request_type, model, attachment_count=0):
+        usage = getattr(response, 'usage', None)
+        if not usage:
+            _logger.warning(
+                "OpenAI response has no usage data: request_type=%s channel_id=%s model=%s",
+                request_type, self.id, model,
+            )
+            return
+
+        input_details = getattr(usage, 'input_tokens_details', None)
+        _logger.info(
+            "OpenAI response usage: request_type=%s channel_id=%s response_id=%s model=%s "
+            "input_tokens=%s cached_tokens=%s cache_write_tokens=%s output_tokens=%s "
+            "total_tokens=%s attachment_count=%s",
+            request_type,
+            self.id,
+            getattr(response, 'id', None),
+            model,
+            usage.input_tokens,
+            getattr(input_details, 'cached_tokens', None),
+            getattr(input_details, 'cache_write_tokens', None),
+            usage.output_tokens,
+            usage.total_tokens,
+            attachment_count,
+        )
 
     def _notify_thread(self, message, msg_vals, **kwargs):
         try:
@@ -751,18 +811,28 @@ class Channel(models.Model):
 
         session_key = self._get_session_key(msg_vals or {})
 
+        include_developer_prompt = False
         try:
             client = OpenAI(api_key=chatgpt_api_key)
-            conversation_id, conversation_sessions = self._get_conversation_for_session(session_key, client)
+            (
+                conversation_id,
+                conversation_sessions,
+                prompt_hashes,
+                prompt_hash,
+                include_developer_prompt,
+            ) = self._get_conversation_for_session(session_key, client, instructions)
 
             max_retries = 2
             
             for retry in range(max_retries):
                 try:
+                    input_items = []
+                    if include_developer_prompt:
+                        input_items.append({'role': 'developer', 'content': instructions})
+                    input_items.append({'role': 'user', 'content': input_content})
                     response_params = {
                         'model': model,
-                        'instructions': instructions,
-                        'input': [{'role': 'user', 'content': input_content}],
+                        'input': input_items,
                         'conversation': conversation_id,
                     }
                     vector_store_id = self._get_chatgpt_vector_store_id()
@@ -771,7 +841,15 @@ class Channel(models.Model):
                             'type': 'file_search',
                             'vector_store_ids': [vector_store_id],
                         }]
+                    _logger.info(
+                        "Sending OpenAI request: request_type=chat channel_id=%s model=%s "
+                        "attempt=%s attachment_count=%s",
+                        self.id, model, retry + 1, len(attachments or []),
+                    )
                     response = client.responses.create(**response_params)
+                    self._log_openai_response_usage(
+                        response, 'chat', model, attachment_count=len(attachments or [])
+                    )
                     if response.status != 'completed' or not response.output_text:
                         _logger.error(f"Response status error for session {session_key}: {response.status}")
                         raise RuntimeError(response.error.message if response.error else f"Unexpected response status: {response.status}")
@@ -784,7 +862,10 @@ class Channel(models.Model):
                 except Exception as error:
                     if "conversation" in str(error).lower() and ("not found" in str(error).lower() or "invalid" in str(error).lower()):
                         _logger.warning(f"Conversation {conversation_id} is invalid for session {session_key}, creating a replacement")
-                        conversation_id = self._replace_invalid_conversation(session_key, conversation_sessions, client)
+                        conversation_id = self._replace_invalid_conversation(
+                            session_key, conversation_sessions, prompt_hashes, prompt_hash, client
+                        )
+                        include_developer_prompt = True
                         continue
                     if isinstance(error, RateLimitError) and retry < max_retries - 1:
                         wait_time = 10
@@ -794,16 +875,22 @@ class Channel(models.Model):
                     elif isinstance(error, RateLimitError):
                         # Final retry exhausted for rate limit
                         _logger.error(f"Rate limit exceeded during API call after {max_retries} retries for session {session_key}")
+                        if include_developer_prompt:
+                            self.reset_chatgpt_conversation(session_key=session_key)
                         return "I'm receiving too many requests right now. Please wait a moment and send your message again."
                     raise
 
         except (APITimeoutError, APIConnectionError) as error:
+            if include_developer_prompt:
+                self.reset_chatgpt_conversation(session_key=session_key)
             _logger.exception(
                 "OpenAI network failure for channel %s, session %s: %s",
                 self.id, session_key, type(error).__name__,
             )
             return "The chat assistant is temporarily unavailable. Please try again in a moment."
         except APIStatusError as error:
+            if include_developer_prompt:
+                self.reset_chatgpt_conversation(session_key=session_key)
             _logger.exception(
                 "OpenAI API failure for channel %s, session %s: status=%s, request_id=%s, error=%s",
                 self.id, session_key, error.status_code, error.request_id, type(error).__name__,
@@ -814,6 +901,8 @@ class Channel(models.Model):
                 return "The chat assistant is temporarily unavailable. Please try again in a moment."
             return "The chat assistant could not process this message. Please try again in a moment."
         except Exception as error:
+            if include_developer_prompt:
+                self.reset_chatgpt_conversation(session_key=session_key)
             _logger.exception(
                 "Unexpected OpenAI integration failure for channel %s, session %s: %s",
                 self.id, session_key, type(error).__name__,
@@ -951,10 +1040,14 @@ class Channel(models.Model):
         })
 
         try:
+            input_items = [{
+                'role': 'developer',
+                'content': f"{instructions}\n\n{inactivity_system_prompt}",
+            }]
+            input_items.extend(transcript)
             response_params = {
                 'model': model,
-                'instructions': f"{instructions}\n\n{inactivity_system_prompt}",
-                'input': transcript,
+                'input': input_items,
             }
             vector_store_id = self._get_chatgpt_vector_store_id()
             if vector_store_id:
@@ -962,9 +1055,15 @@ class Channel(models.Model):
                     'type': 'file_search',
                     'vector_store_ids': [vector_store_id],
                 }]
+            _logger.info(
+                "Sending OpenAI request: request_type=inactivity_followup channel_id=%s model=%s "
+                "transcript_messages=%s",
+                self.id, model, len(transcript),
+            )
             response = OpenAI(api_key=api_key, timeout=20.0).responses.create(
                 **response_params
             )
+            self._log_openai_response_usage(response, 'inactivity_followup', model)
             if response.status == 'completed' and response.output_text:
                 return response.output_text.strip()
         except Exception:
@@ -976,17 +1075,23 @@ class Channel(models.Model):
         if session_key:
             try:
                 conversation_sessions = json.loads(self.chatgpt_conversation_sessions or '{}')
-                if session_key in conversation_sessions:
-                    removed_conversation = conversation_sessions.pop(session_key)
-                    self.sudo().write({'chatgpt_conversation_sessions': json.dumps(conversation_sessions)})
-                    _logger.info(f"Reset ChatGPT conversation {removed_conversation} for session {session_key} in channel {self.id}")
-                    return True
-                else:
-                    _logger.warning(f"No conversation found for session {session_key} in channel {self.id}")
-                    return False
             except (json.JSONDecodeError, TypeError):
-                _logger.error(f"Invalid conversation sessions data in channel {self.id}")
-                return False
+                conversation_sessions = {}
+            try:
+                prompt_hashes = json.loads(self.chatgpt_conversation_prompt_hashes or '{}')
+            except (json.JSONDecodeError, TypeError):
+                prompt_hashes = {}
+            removed_conversation = conversation_sessions.pop(session_key, None)
+            prompt_hashes.pop(session_key, None)
+            self.sudo().write({
+                'chatgpt_conversation_sessions': json.dumps(conversation_sessions),
+                'chatgpt_conversation_prompt_hashes': json.dumps(prompt_hashes),
+            })
+            if removed_conversation:
+                _logger.info(f"Reset ChatGPT conversation {removed_conversation} for session {session_key} in channel {self.id}")
+                return True
+            _logger.warning(f"No conversation found for session {session_key} in channel {self.id}")
+            return False
         else:
             conversation_count = 0
             try:
@@ -995,7 +1100,10 @@ class Channel(models.Model):
             except (json.JSONDecodeError, TypeError):
                 pass
             
-            self.sudo().write({'chatgpt_conversation_sessions': '{}'})
+            self.sudo().write({
+                'chatgpt_conversation_sessions': '{}',
+                'chatgpt_conversation_prompt_hashes': '{}',
+            })
             
             _logger.info(f"Reset all {conversation_count} ChatGPT conversations for channel {self.id}")
             return True
