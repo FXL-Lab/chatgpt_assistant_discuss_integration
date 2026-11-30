@@ -222,7 +222,8 @@ class Channel(models.Model):
                     message.author_id.id,
                 )
                 try:
-                    self._capture_visitor_contact_details(message)
+                    with self.env.cr.savepoint():
+                        self._capture_visitor_contact_details(message)
                 except Exception:
                     _logger.exception(
                         "CRM contact capture failed: channel_id=%s message_id=%s livechat_channel_id=%s",
@@ -230,7 +231,6 @@ class Channel(models.Model):
                         message.id,
                         self.livechat_channel_id.id,
                     )
-                    raise
                 self._sync_chatgpt_crm_internal_note()
 
         config_parameter = self.env['ir.config_parameter'].sudo()
@@ -331,6 +331,35 @@ class Channel(models.Model):
 
         return result
 
+    def _find_compatible_chatgpt_partner(self, lead, partner, email, phone):
+        Partner = self.env['res.partner'].sudo()
+        compatible_company_ids = lead.company_id.ids + [False]
+
+        if partner and partner.company_id and partner.company_id != lead.company_id:
+            _logger.info(
+                "Skipping CRM partner link due to company mismatch: channel_id=%s "
+                "lead_id=%s lead_company_id=%s partner_company_id=%s",
+                self.id,
+                lead.id,
+                lead.company_id.id or False,
+                partner.company_id.id,
+            )
+            partner = Partner
+
+        if not partner and email:
+            partner = Partner.search([
+                ('email_normalized', '=', email),
+                ('company_id', 'in', compatible_company_ids),
+            ], limit=1)
+        if not partner and phone:
+            partner = Partner.search([
+                ('company_id', 'in', compatible_company_ids),
+                '|',
+                ('phone', '=', phone),
+                ('mobile', '=', phone),
+            ], limit=1)
+        return partner
+
     def _capture_visitor_contact_details(self, message):
         self.ensure_one()
         visitor = self.livechat_visitor_id.sudo()
@@ -414,72 +443,82 @@ class Channel(models.Model):
         partner = (
             visitor.chatgpt_contact_partner_id.sudo() if visitor else Partner
         ) or visitor_partner
-        if not partner and email:
-            partner = Partner.search([('email_normalized', '=', email)], limit=1)
-        if not partner and phone:
-            partner = Partner.search(['|', ('phone', '=', phone), ('mobile', '=', phone)], limit=1)
 
         lead = self.chatgpt_crm_lead_id.sudo()
-        if lead:
-            values = {}
-            if lead.type == 'lead':
-                values['type'] = 'opportunity'
-            if partner and not lead.partner_id:
-                values['partner_id'] = partner.id
-            if email and not lead.email_from:
-                values['email_from'] = email
-            if phone:
-                if not lead.mobile:
-                    values['mobile'] = phone
-                if not lead.phone:
-                    values['phone'] = phone
-            if values:
-                lead.write(values)
-                _logger.info(
-                    "CRM opportunity updated from livechat: channel_id=%s message_id=%s "
-                    "lead_id=%s updated_fields=%s",
-                    self.id,
-                    message.id,
-                    lead.id,
-                    ','.join(sorted(values)),
-                )
-            else:
-                _logger.info(
-                    "CRM opportunity already linked with no missing fields: channel_id=%s "
-                    "message_id=%s lead_id=%s",
-                    self.id,
-                    message.id,
-                    lead.id,
-                )
-            return
+        new_lead = not lead
+        if new_lead:
+            livechat_settings = self.livechat_channel_id.sudo()
+            lead_name = livechat_settings.chatgpt_crm_lead_name or livechat_settings.name
+            lead = self.env['crm.lead'].sudo().create({
+                'name': f"{lead_name.strip()} #{self.id}",
+                'type': 'opportunity',
+                'contact_name': visitor_partner.name if visitor_partner else (
+                    visitor.display_name if visitor else guest.name
+                ),
+                'email_from': email or False,
+                'phone': phone or False,
+                'mobile': phone or False,
+                'user_id': livechat_settings.chatgpt_crm_lead_user_id.id or False,
+            })
+            self.sudo().write({'chatgpt_crm_lead_id': lead.id})
 
-        livechat_settings = self.livechat_channel_id.sudo()
-        lead_name = livechat_settings.chatgpt_crm_lead_name or livechat_settings.name
-        lead = self.env['crm.lead'].sudo().create({
-            'name': f"{lead_name.strip()} #{self.id}",
-            'type': 'opportunity',
-            'contact_name': visitor_partner.name if visitor_partner else (
-                visitor.display_name if visitor else guest.name
-            ),
-            'email_from': email or (partner.email if partner else False),
-            'phone': phone or (partner.phone or partner.mobile if partner else False),
-            'mobile': phone or (partner.mobile or partner.phone if partner else False),
-            'user_id': livechat_settings.chatgpt_crm_lead_user_id.id or False,
-        })
-        if partner:
-            lead.partner_id = partner.id
-        self.sudo().write({'chatgpt_crm_lead_id': lead.id})
-        _logger.info(
-            "CRM opportunity created from livechat: channel_id=%s message_id=%s "
-            "livechat_channel_id=%s lead_id=%s partner_id=%s email_found=%s phone_found=%s",
-            self.id,
-            message.id,
-            livechat_settings.id,
-            lead.id,
-            partner.id,
-            bool(email),
-            bool(phone),
-        )
+        if not lead.partner_id:
+            partner = self._find_compatible_chatgpt_partner(lead, partner, email, phone)
+        else:
+            partner = Partner
+
+        values = {}
+        if not new_lead and lead.type == 'lead':
+            values['type'] = 'opportunity'
+        if partner and not lead.partner_id:
+            values['partner_id'] = partner.id
+        if email and not lead.email_from:
+            values['email_from'] = email
+        elif new_lead and partner and not lead.email_from and partner.email:
+            values['email_from'] = partner.email
+        if phone:
+            if not lead.mobile:
+                values['mobile'] = phone
+            if not lead.phone:
+                values['phone'] = phone
+        elif new_lead and partner:
+            if not lead.mobile and (partner.mobile or partner.phone):
+                values['mobile'] = partner.mobile or partner.phone
+            if not lead.phone and (partner.phone or partner.mobile):
+                values['phone'] = partner.phone or partner.mobile
+
+        if values:
+            lead.write(values)
+
+        if new_lead:
+            _logger.info(
+                "CRM opportunity created from livechat: channel_id=%s message_id=%s "
+                "livechat_channel_id=%s lead_id=%s partner_id=%s email_found=%s phone_found=%s",
+                self.id,
+                message.id,
+                livechat_settings.id,
+                lead.id,
+                partner.id or False,
+                bool(email),
+                bool(phone),
+            )
+        elif values:
+            _logger.info(
+                "CRM opportunity updated from livechat: channel_id=%s message_id=%s "
+                "lead_id=%s updated_fields=%s",
+                self.id,
+                message.id,
+                lead.id,
+                ','.join(sorted(values)),
+            )
+        else:
+            _logger.info(
+                "CRM opportunity already linked with no missing fields: channel_id=%s "
+                "message_id=%s lead_id=%s",
+                self.id,
+                message.id,
+                lead.id,
+            )
 
     def _sync_chatgpt_crm_internal_note(self):
         self.ensure_one()
